@@ -1,0 +1,118 @@
+name: WR30U Lite 112M
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wr30u-lite
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare runner
+        run: |
+          mkdir -p report
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev libelf-dev zlib1g-dev python3 python3-setuptools python3-pyelftools python3-venv python3-dev rsync unzip wget swig file curl jq device-tree-compiler squashfs-tools zstd libzstd-dev libgmp-dev libmpc-dev libmpfr-dev libtool patch time xsltproc
+          df -h .
+      - name: Check X-Wrt source and 112M NMBM layout
+        run: |
+          git clone --depth 1 --branch master https://github.com/x-wrt/x-wrt.git src
+          cd src
+          git log -1 --format='%H %cI %s' | tee ../report/source.txt
+          dts=target/linux/mediatek/dts/mt7981b-xiaomi-mi-router-wr30u-112m-nmbm.dts
+          cp "$dts" ../report/
+          grep -F 'xiaomi,mi-router-wr30u-112m-nmbm' "$dts"
+          grep -F 'mediatek,nmbm;' "$dts"
+          grep -Ei 'reg[[:space:]]*=[[:space:]]*<0x0*600000[[:space:]]+0x0*7000000>' "$dts"
+          grep -F 'xiaomi_mi-router-wr30u-112m-nmbm' target/linux/mediatek/image/filogic.mk
+      - name: Configure Chinese LuCI, Wi-Fi client and AP, TUN
+        run: |
+          cd src
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          for f in feeds/*/.git; do
+            echo "$f $(git -C "$(dirname "$f")" rev-parse HEAD)"
+          done >> ../report/source.txt
+          cat > .config <<'CONFIG'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_xiaomi_mi-router-wr30u-112m-nmbm=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_luci-app-package-manager=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_dropbear=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_USE_APK=y
+          CONFIG_AUTOREMOVE=y
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_SDK is not set
+          # CONFIG_IB is not set
+          CONFIG
+          make defconfig
+          ./scripts/diffconfig.sh > ../report/config.diff
+          grep -Fx 'CONFIG_TARGET_mediatek_filogic_DEVICE_xiaomi_mi-router-wr30u-112m-nmbm=y' .config
+          grep -E '^CONFIG_PACKAGE_.*=y$' .config > ../report/packages.txt
+          for pkg in luci-base luci-compat luci-i18n-base-zh-cn curl kmod-tun dropbear; do
+            grep -Fx "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Missing $pkg"; exit 1; }
+          done
+          grep -E '^CONFIG_PACKAGE_wpad[^=]*=y$' .config
+          grep -E '^CONFIG_PACKAGE_apk(-[^=]+)?=y$' .config
+      - name: Download and compile
+        run: |
+          cd src
+          make -j6 download || make -j2 download V=s
+          make -j"$(nproc)" || make -j1 V=s 2>&1 | tee ../report/retry.log
+      - name: Validate sysupgrade metadata and package list
+        run: |
+          cd src
+          out=bin/targets/mediatek/filogic
+          shopt -s nullglob
+          images=("$out"/*-xiaomi_mi-router-wr30u-112m-nmbm-squashfs-sysupgrade.bin)
+          [[ ${#images[@]} == 1 ]]
+          img=${images[0]}
+          staging_dir/host/bin/fwtool -i ../report/metadata.json "$img"
+          jq -e '.supported_devices | index("xiaomi,mi-router-wr30u-112m-nmbm") != null' ../report/metadata.json
+          list="${img%-squashfs-sysupgrade.bin}.manifest"
+          if [[ ! -s "$list" ]]; then
+            manifests=("$out"/*.manifest)
+            [[ ${#manifests[@]} == 1 ]]
+            list=${manifests[0]}
+          fi
+          cp "$list" ../report/manifest.txt
+          for pkg in luci-base luci-compat luci-i18n-base-zh-cn curl kmod-tun dropbear; do
+            grep -E "^$pkg( |$)" "$list"
+          done
+          grep -E '^wpad[^ ]* ' "$list"
+          grep -E '^apk(-[^ ]+)? ' "$list"
+          mkdir ../firmware
+          cp "$img" ../firmware/
+          cd ../firmware
+          sha256sum *.bin > SHA256SUMS
+          du -h *.bin | tee ../report/size.txt >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WR30U-112M-firmware
+          path: firmware/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WR30U-report
+          path: report/
+          retention-days: 7
